@@ -16,7 +16,6 @@ pub struct LowRankMassMatrixStrategy {
     draws: VecDeque<Vec<f64>>,
     grads: VecDeque<Vec<f64>>,
     ndim: usize,
-    background_split: usize,
     settings: LowRankSettings,
 }
 
@@ -29,7 +28,6 @@ impl LowRankMassMatrixStrategy {
             draws,
             grads,
             ndim,
-            background_split: 0,
             settings,
         }
     }
@@ -287,7 +285,6 @@ impl<M: Math> MassMatrixAdaptStrategy<M> for LowRankMassMatrixStrategy {
         point: &impl Point<M>,
         _rng: &mut R,
     ) -> Result<(), NutsError> {
-        self.add_draw(math, point);
         mass_matrix.update_from_grad(
             math,
             point.position(),
@@ -314,21 +311,12 @@ impl<M: Math> MassMatrixAdaptStrategy<M> for LowRankMassMatrixStrategy {
         }
     }
 
-    fn switch(&mut self, _math: &mut M) {
-        for _ in 0..self.background_split {
-            self.draws.pop_front().expect("Could not drop draw");
-            self.grads.pop_front().expect("Could not drop gradient");
-        }
-        self.background_split = self.draws.len();
-        assert!(self.draws.len() == self.grads.len());
+    fn reset(&mut self, _math: &mut M) {
+        self.clear();
     }
 
     fn current_count(&self) -> u64 {
         self.draws.len() as u64
-    }
-
-    fn background_count(&self) -> u64 {
-        self.draws.len().checked_sub(self.background_split).unwrap() as u64
     }
 
     fn adapt(&self, math: &mut M, mass_matrix: &mut Self::Transformation) -> bool {

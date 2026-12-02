@@ -24,16 +24,83 @@ use crate::{
     warmup::{DynamicsOptions, WarmupPhase, WarmupSchedule, set_phase_settings},
 };
 
+/// Stan's windowed warmup schedule.
+///
+/// Warmup starts with an initial buffer where only the step size is adapted,
+/// followed by a series of adaptation windows, and ends with a terminal buffer
+/// where only the step size is adapted. Each adaptation window is twice as
+/// long as the one before. If the window after the next one would not fit
+/// before the terminal buffer, the next window is extended to fill the
+/// remaining draws. At the end of each window, the mass matrix is set from the
+/// draws of that window, and the step size adaptation is restarted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StanWindows {
+    pub(crate) init_buffer: u64,
+    pub(crate) term_buffer: u64,
+    /// The last draw of each adaptation window, in increasing order.
+    pub(crate) window_ends: Vec<u64>,
+}
+
+impl StanWindows {
+    pub(crate) fn new(num_tune: u64, init_buffer: u64, term_buffer: u64, base_window: u64) -> Self {
+        assert!(base_window > 0);
+        // Stan does not adapt the mass matrix with less than 20 warmup draws.
+        if num_tune < 20 {
+            return Self {
+                init_buffer: 0,
+                term_buffer: num_tune,
+                window_ends: vec![],
+            };
+        }
+        let (init_buffer, term_buffer, base_window) =
+            if init_buffer + base_window + term_buffer > num_tune {
+                let init = (0.15 * num_tune as f64) as u64;
+                let term = (0.1 * num_tune as f64) as u64;
+                (init, term, num_tune - (init + term))
+            } else {
+                (init_buffer, term_buffer, base_window)
+            };
+
+        let last_end = num_tune - term_buffer - 1;
+        let mut window_size = base_window;
+        let mut next_end = init_buffer + base_window - 1;
+        let mut window_ends = vec![next_end];
+        while next_end != last_end {
+            window_size *= 2;
+            next_end += window_size;
+            if next_end != last_end && next_end + 2 * window_size >= num_tune - term_buffer {
+                next_end = last_end;
+            }
+            window_ends.push(next_end);
+        }
+
+        Self {
+            init_buffer,
+            term_buffer,
+            window_ends,
+        }
+    }
+
+    /// Whether the draw is part of an adaptation window.
+    fn in_window(&self, draw: u64) -> bool {
+        self.window_ends
+            .last()
+            .is_some_and(|&last| draw >= self.init_buffer && draw <= last)
+    }
+
+    /// Whether the draw is the last draw of an adaptation window.
+    fn is_window_end(&self, draw: u64) -> bool {
+        self.window_ends.binary_search(&draw).is_ok()
+    }
+}
+
 pub struct GlobalStrategy<M: Math, A: MassMatrixAdaptStrategy<M>> {
     step_size: StepSizeStrategy,
     mass_matrix_adapt: A,
     options: EuclideanAdaptOptions<A::Options>,
     schedule: WarmupSchedule,
+    windows: StanWindows,
     tuning: bool,
-    has_initial_mass_matrix: bool,
-    last_update: u64,
-    // Current target window size for the main (non-early) phase; grows after each switch.
-    current_window_size: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -41,15 +108,18 @@ pub struct GlobalStrategy<M: Math, A: MassMatrixAdaptStrategy<M>> {
 pub struct EuclideanAdaptOptions<S: Debug + Default> {
     pub step_size_settings: StepSizeSettings,
     pub mass_matrix_options: S,
-    pub early_window: f64,
-    pub step_size_window: f64,
-    /// Initial window size for the main (non-early) mass-matrix adaptation phase.
-    pub mass_matrix_switch_freq: u64,
-    pub early_mass_matrix_switch_freq: u64,
-    pub mass_matrix_update_freq: u64,
-    /// Multiplicative growth factor applied to the window size after each switch in the
-    /// main phase. 1.0 means constant windows (old behaviour). Must be >= 1.0.
-    pub mass_matrix_window_growth: f64,
+    /// Number of draws at the start of warmup where only the step size is
+    /// adapted. This is the early warmup phase. Stan's `init_buffer`.
+    pub init_buffer: u64,
+    /// Number of draws at the end of warmup where only the step size is
+    /// adapted. Stan's `term_buffer`.
+    pub term_buffer: u64,
+    /// Length of the first mass matrix adaptation window. Stan's `window`.
+    ///
+    /// If `init_buffer + base_window + term_buffer` is larger than the number
+    /// of tuning draws, the buffers are set to 15% and 10% of the tuning draws
+    /// instead, with a single window in between.
+    pub base_window: u64,
     /// Selects the kinetic-energy form and the corresponding integrator.
     ///
     /// - [`KineticEnergyKind::Euclidean`]: standard leapfrog (default for most settings).
@@ -84,25 +154,10 @@ pub struct EuclideanAdaptOptions<S: Debug + Default> {
 impl<S: Debug + Default> EuclideanAdaptOptions<S> {
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         self.step_size_settings.validate()?;
-        if !(0.0..1.0).contains(&self.early_window) {
-            anyhow::bail!(
-                "early_window must be at least 0 and smaller than 1, got {}",
-                self.early_window
-            );
-        }
-        if !(0.0..=1.0).contains(&self.step_size_window) {
-            anyhow::bail!(
-                "step_size_window must be between 0 and 1, got {}",
-                self.step_size_window
-            );
+        if self.base_window == 0 {
+            anyhow::bail!("base_window must be at least 1");
         }
         self.validate_dynamics()?;
-        if !(self.mass_matrix_window_growth.is_finite() && self.mass_matrix_window_growth >= 1.0) {
-            anyhow::bail!(
-                "mass_matrix_window_growth must be at least 1, got {}",
-                self.mass_matrix_window_growth
-            );
-        }
         Ok(())
     }
 }
@@ -112,12 +167,9 @@ impl<S: Debug + Default> Default for EuclideanAdaptOptions<S> {
         Self {
             step_size_settings: StepSizeSettings::default(),
             mass_matrix_options: S::default(),
-            early_window: 0.3,
-            step_size_window: 0.15,
-            mass_matrix_switch_freq: 80,
-            early_mass_matrix_switch_freq: 10,
-            mass_matrix_update_freq: 1,
-            mass_matrix_window_growth: 1.5,
+            init_buffer: 75,
+            term_buffer: 50,
+            base_window: 25,
             trajectory_kind: KineticEnergyKind::default(),
             early_trajectory_kind: None,
             gradient_clipping: None,
@@ -150,9 +202,9 @@ impl<S: Debug + Default> DynamicsOptions for EuclideanAdaptOptions<S> {
 }
 
 impl<M: Math, A: MassMatrixAdaptStrategy<M>> GlobalStrategy<M, A> {
-    /// Adaptation in the early and main phases.
+    /// Adaptation of a tuning draw, following Stan's windowed schedule.
     #[allow(clippy::too_many_arguments)]
-    fn adapt_mass_matrix<R: Rng + ?Sized>(
+    fn adapt_tuning<R: Rng + ?Sized>(
         &mut self,
         math: &mut M,
         options: &mut NutsOptions,
@@ -162,85 +214,27 @@ impl<M: Math, A: MassMatrixAdaptStrategy<M>> GlobalStrategy<M, A> {
         state: &State<M, TransformedPoint<M>>,
         rng: &mut R,
     ) -> Result<(), NutsError> {
-        let phase = self.schedule.phase(draw);
-        let is_early = phase == WarmupPhase::Early;
+        if self.schedule.phase(draw) != WarmupPhase::FinalStepSize {
+            self.step_size
+                .update_min_micro_steps(self.options.walnuts.as_ref(), options);
+        }
+        self.step_size.update_estimator_early();
 
-        self.step_size
-            .update_min_micro_steps(self.options.walnuts.as_ref(), options);
-
-        // At the transition from early to main phase, seed current_window_size as the
-        // maximum of the configured initial size and the background count already
-        // accumulated, so we never shrink the window.
-        if phase == WarmupPhase::Main && self.schedule.is_phase_start(draw) {
-            self.current_window_size = self
-                .current_window_size
-                .max(self.mass_matrix_adapt.background_count());
+        if self.windows.in_window(draw) {
+            self.mass_matrix_adapt
+                .update_estimators(math, &collector.collector2);
         }
 
-        let switch_freq = if is_early {
-            self.options.early_mass_matrix_switch_freq
-        } else {
-            self.current_window_size
-        };
-
-        self.mass_matrix_adapt
-            .update_estimators(math, &collector.collector2);
-        // We only switch if we have switch_freq draws in the background estimate,
-        // and if the number of remaining mass matrix steps is larger than
-        // the switch frequency.
-        let could_switch = self.mass_matrix_adapt.background_count() >= switch_freq;
-        // For the main phase: after switching, the *next* window will be larger, so
-        // we must look ahead using that next size to decide whether there is
-        // still room for another full window before the step-size window.
-        let next_window_size = if is_early {
-            self.options.early_mass_matrix_switch_freq
-        } else {
-            (self.current_window_size + 1).max(
-                (self.current_window_size as f64 * self.options.mass_matrix_window_growth).round()
-                    as u64,
-            )
-        };
-        let no_room_for_window = next_window_size + draw > self.schedule.final_start;
-
-        let mut force_update = false;
-        if could_switch && !no_room_for_window {
-            self.mass_matrix_adapt.switch(math);
-            force_update = true;
-            // Grow the window for the next main-phase switch.
-            if !is_early {
-                self.current_window_size = next_window_size;
-            }
-        }
-
-        let did_change =
-            if force_update | (draw - self.last_update >= self.options.mass_matrix_update_freq) {
-                self.mass_matrix_adapt
-                    .adapt(math, hamiltonian.transformation_mut())
-            } else {
-                false
-            };
-
-        if did_change {
-            self.last_update = draw;
-        }
-
-        if no_room_for_window {
-            self.step_size.update_estimator_late();
-        } else {
-            self.step_size.update_estimator_early();
-        }
-
-        // First time we change the mass matrix
-        if did_change & self.has_initial_mass_matrix {
-            self.has_initial_mass_matrix = false;
+        let is_last = self.schedule.is_last_tuning_draw(draw);
+        if self.windows.is_window_end(draw) {
+            self.mass_matrix_adapt
+                .adapt(math, hamiltonian.transformation_mut());
+            self.mass_matrix_adapt.reset(math);
             let position = math.box_array(state.point().position());
             self.step_size
-                .init(math, options, hamiltonian, &position, rng)?;
-        } else {
-            // Only the last tuning draw if there is no final step size window.
-            let is_last = self.schedule.is_last_tuning_draw(draw);
-            self.step_size.update_stepsize(rng, hamiltonian, is_last)
+                .restart(math, options, hamiltonian, &position, rng)?;
         }
+        self.step_size.update_stepsize(rng, hamiltonian, is_last);
         Ok(())
     }
 }
@@ -252,29 +246,24 @@ impl<M: Math, A: MassMatrixAdaptStrategy<M>> AdaptStrategy<M> for GlobalStrategy
     type Options = EuclideanAdaptOptions<A::Options>;
 
     fn new(math: &mut M, options: Self::Options, num_tune: u64, chain: u64) -> Self {
-        let num_tune_f = num_tune as f64;
-        let step_size_window = (options.step_size_window * num_tune_f) as u64;
-        let early_end = (options.early_window * num_tune_f) as u64;
-        let final_second_step_size = num_tune.saturating_sub(step_size_window);
-
-        // Guaranteed by `EuclideanAdaptOptions::validate`. Without tuning the windows are
-        // never used, because `adapt` stops adapting from the first draw.
-        debug_assert!(num_tune == 0 || early_end < num_tune);
-        debug_assert!(options.mass_matrix_window_growth >= 1.0);
+        let windows = StanWindows::new(
+            num_tune,
+            options.init_buffer,
+            options.term_buffer,
+            options.base_window,
+        );
 
         Self {
             step_size: StepSizeStrategy::new(options.step_size_settings, options.walnuts.is_none()),
             mass_matrix_adapt: A::new(math, options.mass_matrix_options, num_tune, chain),
             options,
             schedule: WarmupSchedule {
-                early_end,
-                final_start: final_second_step_size,
+                early_end: windows.init_buffer,
+                final_start: num_tune - windows.term_buffer,
                 num_tune,
             },
+            windows,
             tuning: true,
-            has_initial_mass_matrix: true,
-            last_update: 0,
-            current_window_size: options.mass_matrix_switch_freq,
         }
     }
 
@@ -315,13 +304,8 @@ impl<M: Math, A: MassMatrixAdaptStrategy<M>> AdaptStrategy<M> for GlobalStrategy
         self.step_size.update(&collector.collector1);
 
         match self.schedule.phase(draw) {
-            WarmupPhase::Early | WarmupPhase::Main => {
-                self.adapt_mass_matrix(math, options, hamiltonian, draw, collector, state, rng)?;
-            }
-            WarmupPhase::FinalStepSize => {
-                self.step_size.update_estimator_late();
-                let is_last = self.schedule.is_last_tuning_draw(draw);
-                self.step_size.update_stepsize(rng, hamiltonian, is_last);
+            WarmupPhase::Early | WarmupPhase::Main | WarmupPhase::FinalStepSize => {
+                self.adapt_tuning(math, options, hamiltonian, draw, collector, state, rng)?;
             }
             WarmupPhase::Sampling => {
                 // Needed for step size jitter
@@ -491,6 +475,44 @@ mod test {
         math::CpuMath,
         transform::{DiagAdaptStrategy, DiagMassMatrix},
     };
+
+    #[test]
+    fn stan_windows() {
+        let windows = |num_tune| StanWindows::new(num_tune, 75, 50, 25);
+
+        let default = windows(1000);
+        assert_eq!(default.init_buffer, 75);
+        assert_eq!(default.term_buffer, 50);
+        assert_eq!(default.window_ends, [99, 149, 249, 449, 949]);
+
+        assert_eq!(windows(2000).window_ends, [99, 149, 249, 449, 849, 1949]);
+        // The second window would not leave room for a third one.
+        assert_eq!(windows(180).window_ends, [99, 129]);
+        assert_eq!(windows(200).window_ends, [99, 149]);
+        assert_eq!(windows(150).window_ends, [99]);
+
+        // Too short for the configured buffers.
+        assert_eq!(
+            windows(100),
+            StanWindows {
+                init_buffer: 15,
+                term_buffer: 10,
+                window_ends: vec![89],
+            }
+        );
+
+        // No mass matrix adaptation with less than 20 tuning draws.
+        let short = windows(19);
+        assert!(short.window_ends.is_empty());
+        assert!((0..19).all(|draw| !short.in_window(draw)));
+
+        assert!(!default.in_window(74));
+        assert!(default.in_window(75));
+        assert!(default.in_window(949));
+        assert!(!default.in_window(950));
+        assert!(default.is_window_end(249));
+        assert!(!default.is_window_end(250));
+    }
 
     #[test]
     fn instanciate_adaptive_sampler() {

@@ -507,7 +507,6 @@ impl Default for DiagMclmcSettings {
 impl Default for LowRankMclmcSettings {
     fn default() -> Self {
         let mut adapt_options = EuclideanAdaptOptions::default();
-        adapt_options.early_mass_matrix_switch_freq = 20;
         adapt_options.step_size_settings.adapt_options.method = StepSizeAdaptMethod::Fixed(0.5);
         default_mclmc_settings(adapt_options, 800, 6, 1000.0)
     }
@@ -807,9 +806,7 @@ impl Default for DiagNutsSettings {
 
 impl Default for LowRankNutsSettings {
     fn default() -> Self {
-        let mut vals = default_nuts_settings(EuclideanAdaptOptions::default(), 800, 6, 1000.0);
-        vals.adapt_options.mass_matrix_update_freq = 20;
-        vals
+        default_nuts_settings(EuclideanAdaptOptions::default(), 800, 6, 1000.0)
     }
 }
 
@@ -2740,12 +2737,8 @@ mod tests {
             cases.push(("Fixed step size", settings));
 
             let mut settings = base;
-            settings.adapt_options.early_window = 1.0;
-            cases.push(("early_window", settings));
-
-            let mut settings = base;
-            settings.adapt_options.mass_matrix_window_growth = 0.5;
-            cases.push(("mass_matrix_window_growth", settings));
+            settings.adapt_options.base_window = 0;
+            cases.push(("base_window", settings));
 
             for (field, settings) in cases {
                 let err = new_chain_error(settings, 4);

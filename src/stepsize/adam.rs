@@ -102,7 +102,6 @@ impl Adam {
     }
 
     /// Reset the optimizer with a new initial step size and bias factor
-    #[allow(dead_code)]
     pub fn reset(&mut self, initial_step: f64, _bias_factor: f64) {
         self.log_step = initial_step.ln();
         self.m = 0.0;

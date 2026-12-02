@@ -129,6 +129,7 @@ impl WarmupSchedule {
     }
 
     /// Whether `draw` is the first draw of its phase.
+    #[cfg(test)]
     pub(crate) fn is_phase_start(&self, draw: u64) -> bool {
         draw == 0 || self.phase(draw) != self.phase(draw - 1)
     }
@@ -172,7 +173,7 @@ mod tests {
     }
 
     /// `early_trajectory_kind` is used exactly in the early phase, which is
-    /// the first 30 draws with the default settings.
+    /// the first 15 of 100 tuning draws with the default settings.
     #[test]
     fn early_trajectory_kind() {
         let euclidean = run(KineticEnergyKind::Euclidean, None);
@@ -181,9 +182,9 @@ mod tests {
             KineticEnergyKind::ExactNormal,
             Some(KineticEnergyKind::Euclidean),
         );
-        assert_ne!(euclidean[..30], exact[..30]);
-        assert_eq!(euclidean[..30], switched[..30]);
-        assert_ne!(euclidean[30..], switched[30..]);
+        assert_ne!(euclidean[..15], exact[..15]);
+        assert_eq!(euclidean[..15], switched[..15]);
+        assert_ne!(euclidean[15..], switched[15..]);
 
         // MCLMC switches the trajectory kind itself, and has no WALNUTS.
         assert!(DiagMclmcSettings::default().validate().is_ok());
@@ -206,7 +207,7 @@ mod tests {
             num_tune: 100,
             ..Default::default()
         };
-        settings.adapt_options.step_size_window = 0.0;
+        settings.adapt_options.term_buffer = 0;
         settings.adapt_options.step_size_settings.jitter = None;
         let mut rng = ChaCha8Rng::seed_from_u64(42);
         let logp = NormalLogp::new(10, 3.0);
@@ -224,10 +225,11 @@ mod tests {
     /// The stats record the phase of each draw.
     #[test]
     fn warmup_phase_stat() {
-        // 30% early window and 15% final step size window of 100 draws.
+        // 100 draws are too few for the default buffers, so Stan uses 15% for
+        // the initial and 10% for the terminal buffer.
         let schedule = WarmupSchedule {
-            early_end: 30,
-            final_start: 85,
+            early_end: 15,
+            final_start: 90,
             num_tune: 100,
         };
         let expected: Vec<_> = (0..110).map(|d| schedule.phase(d).as_str()).collect();

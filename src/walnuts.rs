@@ -755,7 +755,9 @@ mod tests {
         }
         let mut settings = fixed_step_settings(0.5, KineticEnergyKind::Euclidean, Some(walnuts));
         settings.num_tune = 100;
-        settings.adapt_options.early_window = 0.3;
+        settings.adapt_options.init_buffer = 30;
+        settings.adapt_options.base_window = 20;
+        settings.adapt_options.term_buffer = 10;
 
         let mut rng = ChaCha8Rng::seed_from_u64(42);
         let logp = NormalLogp::new(10, 3.0);
@@ -786,9 +788,9 @@ mod tests {
         assert_eq!(walnuts.early_max_energy_error, Some(f64::INFINITY));
 
         let adapt: EuclideanAdaptOptions<crate::DiagAdaptExpSettings> =
-            serde_json::from_str(r#"{"early_window": 0.2, "walnuts": {}}"#).unwrap();
-        assert_eq!(adapt.early_window, 0.2);
-        assert_eq!(adapt.step_size_window, 0.15);
+            serde_json::from_str(r#"{"init_buffer": 20, "walnuts": {}}"#).unwrap();
+        assert_eq!(adapt.init_buffer, 20);
+        assert_eq!(adapt.term_buffer, 50);
         assert_eq!(adapt.gradient_clipping, None);
         assert_eq!(adapt.early_gradient_clipping, Some(1e6));
         assert_eq!(adapt.walnuts.unwrap().max_step_halvings, 8);

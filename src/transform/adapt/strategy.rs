@@ -14,19 +14,22 @@ pub trait MassMatrixAdaptStrategy<M: Math>: SamplerStats<M> {
     type Collector: Collector<M, TransformedPoint<M>>;
     type Options: std::fmt::Debug + Default + Clone + Send + Sync + Copy;
 
+    /// Add the draw in `collector` to the estimators of the current window.
     fn update_estimators(&mut self, math: &mut M, collector: &Self::Collector);
 
-    fn switch(&mut self, math: &mut M);
+    /// Discard all draws, to start a new adaptation window.
+    fn reset(&mut self, math: &mut M);
 
     fn current_count(&self) -> u64;
 
-    fn background_count(&self) -> u64;
-
-    /// Give the opportunity to update the potential and return if it was changed
+    /// Update the transformation from the draws of the current window and
+    /// return if it was changed
     fn adapt(&self, math: &mut M, mass_matrix: &mut Self::Transformation) -> bool;
 
     fn new(math: &mut M, options: Self::Options, _num_tune: u64, _chain: u64) -> Self;
 
+    /// Set the initial transformation. This does not add `point` to the
+    /// estimators, which only see the draws of the adaptation windows.
     fn init<R: Rng + ?Sized>(
         &mut self,
         math: &mut M,

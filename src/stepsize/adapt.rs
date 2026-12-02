@@ -118,6 +118,59 @@ impl Strategy {
             *hamiltonian.step_size_mut() = step_size;
             return Ok(());
         };
+        let initial_step = self.options.initial_step;
+        let step_size = self.find_reasonable_step_size(
+            math,
+            options,
+            hamiltonian,
+            position,
+            rng,
+            initial_step,
+        )?;
+        match self.adaptation.as_mut().expect("Adaptation must be set") {
+            Either::Left(adapt) => adapt.set_initial_step_size(step_size),
+            Either::Right(adapt) => adapt.set_initial_step_size(step_size),
+        }
+        Ok(())
+    }
+
+    /// Restart the adaptation after the mass matrix changed, as Stan does at
+    /// the end of each adaptation window: search for a reasonable step size
+    /// starting from the current one, and forget the adaptation history.
+    pub fn restart<M: Math, R: Rng + ?Sized, P: Point<M>>(
+        &mut self,
+        math: &mut M,
+        options: &mut NutsOptions,
+        hamiltonian: &mut impl Hamiltonian<M, Point = P>,
+        position: &[f64],
+        rng: &mut R,
+    ) -> Result<(), NutsError> {
+        let current = match self.adaptation.as_ref() {
+            None => return Ok(()),
+            Some(Either::Left(adapt)) => adapt.current_step_size(),
+            Some(Either::Right(adapt)) => adapt.current_step_size(),
+        };
+        let step_size =
+            self.find_reasonable_step_size(math, options, hamiltonian, position, rng, current)?;
+        match self.adaptation.as_mut().expect("Adaptation must be set") {
+            Either::Left(adapt) => adapt.reset(step_size, 10.),
+            Either::Right(adapt) => adapt.reset(step_size, 10.),
+        }
+        Ok(())
+    }
+
+    /// Double or halve `start` until the acceptance rate of a single leapfrog
+    /// step crosses the target. Falls back to `start` if that does not happen
+    /// within 100 tries.
+    fn find_reasonable_step_size<M: Math, R: Rng + ?Sized, P: Point<M>>(
+        &self,
+        math: &mut M,
+        options: &mut NutsOptions,
+        hamiltonian: &mut impl Hamiltonian<M, Point = P>,
+        position: &[f64],
+        rng: &mut R,
+        start: f64,
+    ) -> Result<f64, NutsError> {
         let mut state = hamiltonian.init_state(math, position)?;
         hamiltonian.initialize_trajectory(math, &mut state, true, rng)?;
 
@@ -133,7 +186,7 @@ impl Strategy {
 
         collector.register_init(math, &state, options);
 
-        *hamiltonian.step_size_mut() = self.options.initial_step;
+        *hamiltonian.step_size_mut() = start;
 
         let state_next = hamiltonian.leapfrog(
             math,
@@ -178,15 +231,7 @@ impl Strategy {
                 Direction::Forward => {
                     if (accept_stat <= self.options.target_accept) | (hamiltonian.step_size() > 1e5)
                     {
-                        match self.adaptation.as_mut().expect("Adaptation must be set") {
-                            Either::Left(adapt) => {
-                                adapt.set_initial_step_size(hamiltonian.step_size());
-                            }
-                            Either::Right(adapt) => {
-                                adapt.set_initial_step_size(hamiltonian.step_size());
-                            }
-                        }
-                        return Ok(());
+                        return Ok(hamiltonian.step_size());
                     }
                     *hamiltonian.step_size_mut() *= 2.;
                 }
@@ -194,23 +239,14 @@ impl Strategy {
                     if (accept_stat >= self.options.target_accept)
                         | (hamiltonian.step_size() < 1e-10)
                     {
-                        match self.adaptation.as_mut().expect("Adaptation must be set") {
-                            Either::Left(adapt) => {
-                                adapt.set_initial_step_size(hamiltonian.step_size());
-                            }
-                            Either::Right(adapt) => {
-                                adapt.set_initial_step_size(hamiltonian.step_size());
-                            }
-                        }
-                        return Ok(());
+                        return Ok(hamiltonian.step_size());
                     }
                     *hamiltonian.step_size_mut() /= 2.;
                 }
             }
         }
-        // If we don't find something better, use the specified initial value
-        *hamiltonian.step_size_mut() = self.options.initial_step;
-        Ok(())
+        *hamiltonian.step_size_mut() = start;
+        Ok(start)
     }
 
     /// Multiply the current and future step sizes by `factor`, keeping the

@@ -108,8 +108,6 @@ impl Default for DiagAdaptExpSettings {
 pub struct Strategy<M: Math> {
     exp_variance_draw: RunningVariance<M>,
     exp_variance_grad: RunningVariance<M>,
-    exp_variance_grad_bg: RunningVariance<M>,
-    exp_variance_draw_bg: RunningVariance<M>,
     _settings: DiagAdaptExpSettings,
     _phantom: PhantomData<M>,
 }
@@ -135,26 +133,17 @@ impl<M: Math> MassMatrixAdaptStrategy<M> for Strategy<M> {
         if collector.is_good {
             self.exp_variance_draw.add_sample(math, &collector.draw);
             self.exp_variance_grad.add_sample(math, &collector.grad);
-            self.exp_variance_draw_bg.add_sample(math, &collector.draw);
-            self.exp_variance_grad_bg.add_sample(math, &collector.grad);
         }
     }
 
-    fn switch(&mut self, math: &mut M) {
-        self.exp_variance_draw =
-            std::mem::replace(&mut self.exp_variance_draw_bg, RunningVariance::new(math));
-        self.exp_variance_grad =
-            std::mem::replace(&mut self.exp_variance_grad_bg, RunningVariance::new(math));
+    fn reset(&mut self, math: &mut M) {
+        self.exp_variance_draw = RunningVariance::new(math);
+        self.exp_variance_grad = RunningVariance::new(math);
     }
 
     fn current_count(&self) -> u64 {
         assert!(self.exp_variance_draw.count() == self.exp_variance_grad.count());
         self.exp_variance_draw.count()
-    }
-
-    fn background_count(&self) -> u64 {
-        assert!(self.exp_variance_draw_bg.count() == self.exp_variance_grad_bg.count());
-        self.exp_variance_draw_bg.count()
     }
 
     /// Give the opportunity to update the potential and return if it was changed
@@ -199,8 +188,6 @@ impl<M: Math> MassMatrixAdaptStrategy<M> for Strategy<M> {
         Self {
             exp_variance_draw: RunningVariance::new(math),
             exp_variance_grad: RunningVariance::new(math),
-            exp_variance_draw_bg: RunningVariance::new(math),
-            exp_variance_grad_bg: RunningVariance::new(math),
             _settings: options,
             _phantom: PhantomData,
         }
@@ -214,11 +201,6 @@ impl<M: Math> MassMatrixAdaptStrategy<M> for Strategy<M> {
         point: &impl Point<M>,
         _rng: &mut R,
     ) -> Result<(), NutsError> {
-        self.exp_variance_draw.add_sample(math, point.position());
-        self.exp_variance_draw_bg.add_sample(math, point.position());
-        self.exp_variance_grad.add_sample(math, point.gradient());
-        self.exp_variance_grad_bg.add_sample(math, point.gradient());
-
         mass_matrix.update_diag_grad(
             math,
             point.position(),

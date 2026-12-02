@@ -365,8 +365,8 @@ mod tests {
             assert!(stats.divergence.diverging);
             let gradient = stats.point.gradient.unwrap();
             let exact: Vec<_> = position.iter().map(|x| 3.0 - x).collect();
-            // The early phase is the first 30 draws.
-            if draw < 30 {
+            // The early phase is the first 15 draws.
+            if draw < 15 {
                 assert!(gradient.iter().zip(&exact).all(|(g, e)| g.abs() < e.abs()));
             } else {
                 assert_eq!(gradient, exact, "draw {draw}");
