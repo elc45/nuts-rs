@@ -94,9 +94,10 @@ const INIT_UPPER_LIMIT: f64 = 1e20f64;
 pub struct DiagAdaptExpSettings {
     pub store_mass_matrix: bool,
     pub use_grad_based_estimate: bool,
-    /// Estimate the mass matrix like Stan's `diag_e` metric: start from the
-    /// identity, use the regularized sample variance of all draws, and ignore
-    /// gradients. Takes precedence over `use_grad_based_estimate`.
+    /// Estimate later mass-matrix updates like Stan's `diag_e` metric: the
+    /// regularized sample variance of all draws, ignoring gradients. The
+    /// starting metric stays nutpie's gradient initialization. Takes
+    /// precedence over `use_grad_based_estimate`.
     #[serde(default)]
     pub use_stan_estimate: bool,
 }
@@ -230,15 +231,9 @@ impl<M: Math> MassMatrixAdaptStrategy<M> for Strategy<M> {
         point: &impl Point<M>,
         _rng: &mut R,
     ) -> Result<(), NutsError> {
-        if self._settings.use_stan_estimate {
-            let mut ones = math.new_array();
-            math.fill_array(&mut ones, 1.0);
-            let mut zeros = math.new_array();
-            math.fill_array(&mut zeros, 0.0);
-            mass_matrix.set_transform(math, &ones, &zeros);
-            return Ok(());
-        }
-
+        // Nutpie's initialization, including when later updates use Stan's
+        // diag_e estimator: the metric starts from the gradient at the
+        // initial point rather than the identity.
         mass_matrix.update_diag_grad(
             math,
             point.position(),
